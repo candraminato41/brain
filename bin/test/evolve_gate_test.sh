@@ -794,6 +794,20 @@ printf 'def broken(\n' >"$fx/hands/tests/sparrow/broken.py"
 commit
 refuses "a new hand whose test package holds a broken sibling is refused" hand-contract
 
+# A test file that ast.parse accepts but py_compile rejects (a bare
+# return) is refused once, for not parsing -- not again for holding
+# no test.
+branch
+hand_sparrow
+printf 'return\n' >"$fx/hands/tests/test_sparrow.py"
+commit
+code=0; run "$base" HEAD || code=$?
+if [ "$code" = 1 ] && jq -e '[.refused[] | select(.rule == "hand-contract")] | length == 1' "$scratch/out" >/dev/null 2>&1; then
+  pass "a new hand whose test fails py_compile is refused once"
+else
+  fail "a new hand whose test fails py_compile is refused once (exit $code: $(jq -c '.refused' "$scratch/out" 2>/dev/null))"
+fi
+
 # --- the gate leaves the candidate byte-for-byte unchanged ------------------------
 branch
 put brain/playbooks/morning.md "a change"

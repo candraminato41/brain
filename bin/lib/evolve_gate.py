@@ -916,7 +916,7 @@ def check_hands(copy: Path, changes: list[Change], base_tree: set[str],
             parses = False
             refused.append(Refusal(RULE_HAND, f"new hand {name}'s test does not parse: {exc}"))
         count = _hand_test_count(copy, name)
-        if count == 0:
+        if parses and count == 0:
             refused.append(Refusal(RULE_HAND, f"new hand {name}'s test holds no test"))
         elif count is None and parses:
             # The entry file parses but a package sibling does not (or a
