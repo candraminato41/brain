@@ -834,40 +834,341 @@ def _test_file(copy: Path, name: str) -> Path | None:
     return None
 
 
+#: unittest's own test bases, mapped to whether an async test_* on them
+#: really runs: only IsolatedAsyncioTestCase awaits it; on a plain
+#: TestCase the coroutine is created, never awaited, and the case passes
+#: without its body running.
+_TESTCASE_ROOTS = {"TestCase": False, "IsolatedAsyncioTestCase": True}
+
+
+@dataclass
+class _TestFile:
+    """One parsed file of a hand's test, read as data, never run."""
+    path: Path
+    tree: ast.Module
+    # local name -> (dotted module it was imported as, line of the import)
+    modules: dict[str, tuple[str, int]] = field(default_factory=dict)
+    # local name -> (module or None, original name, relative level, line)
+    from_imports: dict[str, tuple[str | None, str, int, int]] = \
+        field(default_factory=dict)
+    # top-level class name -> its definition (the last one wins, as at runtime)
+    classes: dict[str, ast.ClassDef] = field(default_factory=dict)
+    # Names still bound at the end of the module to a class defined there
+    # (the definition) or imported there (None); a later del or rebinding
+    # removes the name, and a class nested in a function or under a
+    # condition never enters it.
+    namespace: dict[str, ast.ClassDef | None] = field(default_factory=dict)
+
+
+def _parse_test_file(path: Path) -> _TestFile | None:
+    """Parse PATH from its raw bytes, so a BOM or a coding cookie is
+    honoured the way py_compile honours it. None when it does not parse
+    or cannot be read."""
+    try:
+        tree = ast.parse(path.read_bytes())
+    except (OSError, SyntaxError, ValueError):
+        return None
+    parsed = _TestFile(path=path, tree=tree)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef):
+            parsed.classes[node.name] = node
+            parsed.namespace[node.name] = node
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                local = alias.asname or alias.name.split(".")[0]
+                dotted = alias.name if alias.asname else local
+                parsed.modules[local] = (dotted, node.lineno)
+                parsed.namespace.pop(local, None)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                parsed.from_imports[local] = \
+                    (node.module, alias.name, node.level, node.lineno)
+                # An imported name sits in the module namespace, where
+                # discovery finds it if it is a TestCase subclass.
+                parsed.namespace[local] = None
+        elif isinstance(node, ast.Delete):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    parsed.namespace.pop(target.id, None)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) \
+                else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    parsed.namespace.pop(target.id, None)
+    return parsed
+
+
+class _HandTests:
+    """The static shape of one new hand's test: which top-level classes
+    derive from unittest.TestCase, and which test_* names each holds,
+    its own and inherited. Bases are followed through local classes and
+    through imports that resolve to a file under hands/tests (the
+    sibling support module the existing hands keep their Scratch in);
+    a base that cannot be followed that way earns no credit, so a plain
+    class, however it is dressed, holds no test."""
+
+    def __init__(self, tests_dir: Path, files: list[_TestFile]):
+        self.tests_dir = tests_dir
+        self.files = {parsed.path: parsed for parsed in files}
+        self._lineage: dict[tuple[Path, str], bool | None] = {}
+
+    def _module_file(self, start: Path, module: str | None,
+                     level: int) -> Path | None:
+        """The file under hands/tests that MODULE imported from START
+        names, or None when it names something outside the tests tree
+        (the standard library, an installed package) or nothing there."""
+        if level:
+            # A relative import is anchored at the importing file's
+            # package: its directory, unless the file sits directly in
+            # hands/tests, where discovery loads it as a top-level
+            # module and a relative import cannot run at all.
+            if start.parent == self.tests_dir:
+                return None
+            base = start.parent
+            for _ in range(level - 1):
+                base = base.parent
+        else:
+            base = self.tests_dir
+        parts = module.split(".") if module else []
+        candidate = base.joinpath(*parts) if parts else base
+        for path in (candidate.with_suffix(".py"),
+                     candidate / "__init__.py"):
+            if path.is_file() and self.tests_dir in path.parents:
+                return path
+        return None
+
+    def _file(self, path: Path) -> _TestFile | None:
+        if path not in self.files:
+            parsed = _parse_test_file(path)
+            if parsed is None:
+                return None
+            self.files[path] = parsed
+        return self.files[path]
+
+    def _imported_class(self, parsed: _TestFile,
+                        local: str) -> tuple[_TestFile, ast.ClassDef] | None:
+        """The class a from-imported name in PARSED brings in, when its
+        module resolves under hands/tests and defines it at top level."""
+        module, original, level, _line = parsed.from_imports[local]
+        path = self._module_file(parsed.path, module, level)
+        if path is None:
+            return None
+        target = self._file(path)
+        if target is None or original not in target.classes:
+            return None
+        return target, target.classes[original]
+
+    def _resolve_base(self, parsed: _TestFile, base: ast.expr,
+                      before: int) -> tuple[_TestFile, ast.ClassDef] | None:
+        """The class definition BASE names, when it is a local class or
+        an import that resolves under hands/tests. Only a definition or
+        import above the subclass (BEFORE its line) can be its base;
+        one below it is a NameError when the module loads."""
+        if isinstance(base, ast.Name):
+            node = parsed.classes.get(base.id)
+            if node is not None and node.lineno < before and \
+                    parsed.namespace.get(base.id) is node:
+                return parsed, node
+            if base.id in parsed.from_imports and \
+                    parsed.from_imports[base.id][3] < before:
+                return self._imported_class(parsed, base.id)
+            return None
+        if isinstance(base, ast.Attribute):
+            parts = []
+            node: ast.expr = base
+            while isinstance(node, ast.Attribute):
+                parts.append(node.attr)
+                node = node.value
+            if not isinstance(node, ast.Name):
+                return None
+            *module_parts, class_name = reversed(parts)
+            if node.id in parsed.modules and \
+                    parsed.modules[node.id][1] < before:
+                module = ".".join([parsed.modules[node.id][0],
+                                   *module_parts])
+                path = self._module_file(parsed.path, module, 0)
+            elif node.id in parsed.from_imports and \
+                    parsed.from_imports[node.id][3] < before:
+                imported, original, level, _line = \
+                    parsed.from_imports[node.id]
+                dotted = ".".join(p for p in (imported, original) if p)
+                module = ".".join([dotted, *module_parts])
+                path = self._module_file(parsed.path, module, level)
+            else:
+                return None
+            if path is None:
+                return None
+            target = self._file(path)
+            if target is None or class_name not in target.classes:
+                return None
+            return target, target.classes[class_name]
+        if isinstance(base, ast.Subscript):
+            return self._resolve_base(parsed, base.value, before)
+        return None
+
+    def _base_lineage(self, parsed: _TestFile, base: ast.expr,
+                      before: int) -> bool | None:
+        """Whether BASE derives from unittest.TestCase: False for a
+        plain TestCase lineage, True when an async test_* on it would
+        be awaited (IsolatedAsyncioTestCase lineage), None when it
+        cannot be followed to an answer. A base that resolves inside
+        the tests tree is judged by what it resolves to, even when it
+        is spelled TestCase. One that does not resolve is taken at its
+        word only when it is spelled TestCase or
+        IsolatedAsyncioTestCase, imported or as an imported module's
+        attribute -- that is how a test base from another library is
+        spelled; an alias renaming something else to TestCase is not."""
+        found = self._resolve_base(parsed, base, before)
+        if found is not None:
+            return self._lineage_of(*found)
+        if isinstance(base, ast.Name) and base.id in parsed.from_imports:
+            module, original, _level, line = parsed.from_imports[base.id]
+            if line < before and original in _TESTCASE_ROOTS and \
+                    (module == "unittest" or base.id == original):
+                return _TESTCASE_ROOTS[original]
+        if isinstance(base, ast.Attribute) and base.attr in _TESTCASE_ROOTS:
+            root: ast.expr = base
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if isinstance(root, ast.Name) and (
+                    (root.id in parsed.modules
+                     and parsed.modules[root.id][1] < before)
+                    or (root.id in parsed.from_imports
+                        and parsed.from_imports[root.id][3] < before)):
+                return _TESTCASE_ROOTS[base.attr]
+        if isinstance(base, ast.Subscript):
+            return self._base_lineage(parsed, base.value, before)
+        return None
+
+    def _lineage_of(self, parsed: _TestFile,
+                    node: ast.ClassDef) -> bool | None:
+        """Whether the top-level class NODE in PARSED derives from
+        unittest.TestCase, following its bases; None when no base can
+        be followed to an answer. Cycles answer None."""
+        key = (parsed.path, node.name)
+        if key in self._lineage:
+            return self._lineage[key]
+        self._lineage[key] = None  # a cycle back here earns no credit
+        answer: bool | None = None
+        for base in node.bases:
+            lineage = self._base_lineage(parsed, base, node.lineno)
+            if lineage is not None:
+                # One TestCase base is enough; async runs if any base
+                # in the lineage awaits it.
+                answer = bool(answer) or lineage
+        self._lineage[key] = answer
+        return answer
+
+    def _own_tests(self, node: ast.ClassDef) -> tuple[set[str], set[str]]:
+        """The (sync, async) test_* names NODE's own body holds. A
+        test_* assigned a callable counts as discovery counts it; one
+        assigned anything else does not."""
+        sync: set[str] = set()
+        async_: set[str] = set()
+        for item in node.body:
+            if isinstance(item, ast.FunctionDef) and \
+                    item.name.startswith("test_"):
+                sync.add(item.name)
+            elif isinstance(item, ast.AsyncFunctionDef) and \
+                    item.name.startswith("test_"):
+                async_.add(item.name)
+            elif isinstance(item, ast.Assign) and isinstance(
+                    item.value, (ast.Lambda, ast.Name, ast.Attribute)):
+                for target in item.targets:
+                    if isinstance(target, ast.Name) and \
+                            target.id.startswith("test_"):
+                        sync.add(target.id)
+        return sync, async_
+
+    def _held_names(self, parsed: _TestFile, node: ast.ClassDef,
+                    async_runs: bool,
+                    seen: frozenset[tuple[Path, str]]) -> set[str]:
+        """The test_* names NODE holds, its own and the ones inherited
+        through bases that resolve inside the tests tree. An async
+        test_* counts only where it would be awaited."""
+        key = (parsed.path, node.name)
+        if key in seen:
+            return set()
+        seen = seen | {key}
+        sync, async_ = self._own_tests(node)
+        names = set(sync)
+        if async_runs:
+            names |= async_
+        for base in node.bases:
+            found = self._resolve_base(parsed, base, node.lineno)
+            if found is not None and self._lineage_of(*found) is not None:
+                names |= self._held_names(found[0], found[1],
+                                          async_runs, seen)
+        return names
+
+    def _held_tests(self, parsed: _TestFile, node: ast.ClassDef) -> int:
+        """How many test_* names NODE holds when it derives from
+        unittest.TestCase; 0 when it does not or cannot be shown to."""
+        lineage = self._lineage_of(parsed, node)
+        if lineage is None:
+            return 0
+        return len(self._held_names(parsed, node, lineage, frozenset()))
+
+    def count(self, loaded: list[_TestFile]) -> int:
+        """The tests discovery would find in the LOADED files: every
+        name left in a loaded module's namespace that is, or imports, a
+        TestCase subclass, holding its own and inherited test_* names.
+        A support module discovery never loads earns nothing by itself;
+        its classes count through the test module that derives from or
+        imports them, which is also how discovery reaches them."""
+        total = 0
+        for parsed in loaded:
+            for name, node in parsed.namespace.items():
+                if node is not None:
+                    total += self._held_tests(parsed, node)
+                elif name in parsed.from_imports:
+                    found = self._imported_class(parsed, name)
+                    if found is not None:
+                        total += self._held_tests(*found)
+        return total
+
+
 def _hand_test_count(copy: Path, name: str) -> int | None:
-    """How many tests hand NAME's test file (or test package) in COPY holds,
-    counted from the source, never by running it: test_* methods on a class.
-    A module-level load_tests earns no credit by itself — what it returns is
-    runtime behaviour, and one returning an empty suite discovers zero
-    cases; a load_tests that genuinely adds tests sits beside classes whose
-    test_* methods already count. Files are parsed from their raw bytes, so
-    a BOM or a coding cookie is honoured the way py_compile honours it.
-    None when a file does not parse or cannot be read; the caller refuses
-    that too, so an unreadable count never passes as a test held. A test
-    file that parses but holds no test is still a new hand without a test;
-    unittest would discover zero cases in it, which only the sandboxed run
-    would notice, and only as a checks failure."""
+    """How many tests hand NAME's test file (or test package) in COPY
+    holds, counted from the source, never by running it: the test_*
+    methods discovery would find on a top-level unittest.TestCase
+    subclass, its own and inherited. A test_* on a plain class, on a
+    class nested in a function or under a condition, or an async
+    test_* on a plain TestCase discovers no real case and earns no
+    credit, and neither does a module-level load_tests by itself --
+    what it returns is runtime behaviour, and one returning an empty
+    suite discovers zero cases. Files are parsed from their raw bytes,
+    so a BOM or a coding cookie is honoured the way py_compile honours
+    it. None when a file does not parse or cannot be read; the caller
+    refuses that too, so an unreadable count never passes as a test
+    held."""
     tests = copy / "hands" / "tests"
     single = tests / f"test_{name}.py"
     if single.is_file():
-        files = [single]
+        paths = [single]
+        loaded = {single}
     elif (tests / name / "__init__.py").is_file():
-        files = sorted((tests / name).rglob("*.py"))
+        paths = sorted((tests / name).rglob("*.py"))
+        # Discovery loads the package and its test modules; a sibling
+        # support module is reached only through them.
+        loaded = {path for path in paths
+                  if path.name == "__init__.py"
+                  or path.name.startswith("test")}
     else:
         return None
-    count = 0
-    for path in files:
-        try:
-            tree = ast.parse(path.read_bytes())
-        except (OSError, SyntaxError, ValueError):
+    parsed_files = []
+    for path in paths:
+        parsed = _parse_test_file(path)
+        if parsed is None:
             return None
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                count += sum(1 for item in node.body
-                             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
-                             and item.name.startswith("test_"))
-    return count
-
+        parsed_files.append(parsed)
+    hand = _HandTests(tests, parsed_files)
+    return hand.count([parsed for parsed in parsed_files
+                       if parsed.path in loaded])
 
 def check_hands(copy: Path, changes: list[Change], base_tree: set[str],
                 sandbox: str, base_hand_rows: set[str]) -> tuple[list[Refusal], list[dict]]:

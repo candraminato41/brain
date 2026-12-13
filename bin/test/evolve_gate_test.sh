@@ -782,6 +782,191 @@ EOF
 commit
 refuses "a new hand whose test file holds only load_tests is refused" hand-contract
 
+# Only a test unittest discovery would find counts: a test_* method on a
+# plain class, on a TestCase nested in a function or under if False, or an
+# async test_* on a plain TestCase (the coroutine is never awaited) all
+# discover zero real cases, so each is refused like an empty file.
+branch
+hand_sparrow
+printf 'class Sparrow:\n    def test_ok(self):\n        pass\n' \
+  >"$fx/hands/tests/test_sparrow.py"
+commit
+refuses "a new hand whose test is a plain class is refused" hand-contract
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+def make():
+    class SparrowTest(unittest.TestCase):
+        def test_ok(self):
+            pass
+
+    return SparrowTest
+EOF
+commit
+refuses "a new hand whose TestCase is nested in a function is refused" hand-contract
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+if False:
+    class SparrowTest(unittest.TestCase):
+        def test_ok(self):
+            pass
+EOF
+commit
+refuses "a new hand whose TestCase sits under if False is refused" hand-contract
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    async def test_ok(self):
+        pass
+EOF
+commit
+refuses "a new hand whose only test is async on a plain TestCase is refused" hand-contract
+
+# The discoverable shapes still pass: an imported TestCase, a local
+# subclass chain, a test inherited from a local base, and an async test
+# on IsolatedAsyncioTestCase.
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+from unittest import TestCase
+
+
+class SparrowTest(TestCase):
+    def test_ok(self):
+        pass
+EOF
+commit
+passes "a new hand whose test derives from an imported TestCase passes"
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class Scratch(unittest.TestCase):
+    pass
+
+
+class SparrowTest(Scratch):
+    def test_ok(self):
+        pass
+EOF
+commit
+passes "a new hand whose test derives from a local TestCase subclass passes"
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class Scratch(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+class SparrowTest(Scratch):
+    pass
+EOF
+commit
+passes "a new hand whose test is inherited from a local base passes"
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.IsolatedAsyncioTestCase):
+    async def test_ok(self):
+        pass
+EOF
+commit
+passes "a new hand whose async test sits on IsolatedAsyncioTestCase passes"
+
+# A test package may keep its base in a sibling support module, the shape
+# the existing hands use: deriving from it counts, inheriting its test
+# counts, but a plain sibling base holding the only test_* does not.
+branch
+hand_sparrow
+rm "$fx/hands/tests/test_sparrow.py"
+mkdir -p "$fx/hands/tests/sparrow"
+printf '' >"$fx/hands/tests/sparrow/__init__.py"
+cat >"$fx/hands/tests/sparrow/support.py" <<'EOF'
+import unittest
+
+
+class Scratch(unittest.TestCase):
+    pass
+EOF
+cat >"$fx/hands/tests/sparrow/test_sparrow.py" <<'EOF'
+from .support import Scratch
+
+
+class SparrowTest(Scratch):
+    def test_ok(self):
+        pass
+EOF
+commit
+passes "a new hand whose test derives from a sibling support base passes"
+
+branch
+hand_sparrow
+rm "$fx/hands/tests/test_sparrow.py"
+mkdir -p "$fx/hands/tests/sparrow"
+printf '' >"$fx/hands/tests/sparrow/__init__.py"
+cat >"$fx/hands/tests/sparrow/support.py" <<'EOF'
+import unittest
+
+
+class Scratch(unittest.TestCase):
+    def test_ok(self):
+        pass
+EOF
+cat >"$fx/hands/tests/sparrow/test_sparrow.py" <<'EOF'
+from .support import Scratch
+
+
+class SparrowTest(Scratch):
+    pass
+EOF
+commit
+passes "a new hand whose test is inherited from a sibling support base passes"
+
+branch
+hand_sparrow
+rm "$fx/hands/tests/test_sparrow.py"
+mkdir -p "$fx/hands/tests/sparrow"
+printf '' >"$fx/hands/tests/sparrow/__init__.py"
+cat >"$fx/hands/tests/sparrow/support.py" <<'EOF'
+class Plain:
+    def test_ok(self):
+        pass
+EOF
+cat >"$fx/hands/tests/sparrow/test_sparrow.py" <<'EOF'
+from .support import Plain
+
+
+class SparrowTest(Plain):
+    pass
+EOF
+commit
+refuses "a new hand whose only test sits on a plain sibling base is refused" hand-contract
+
 # An empty test package does not become acceptable by adding a sibling
 # file that does not parse: the count cannot be taken, and that fails
 # closed instead of passing the static half.
