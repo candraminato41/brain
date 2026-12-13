@@ -1273,6 +1273,436 @@ EOF
 commit
 passes "a new hand whose test sits in a nested package passes"
 
+# A valid test file nested deeper than the recursion limit -- a sum of
+# 1,200 operands parses and compiles -- must not abort the gate: the
+# count walks it iteratively and still finds the test.
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+EOF
+python3 -c 'print("x = " + " + ".join(["1"] * 1200))' \
+  >>"$fx/hands/tests/test_sparrow.py"
+commit
+passes "a new hand whose test holds a deeply nested expression passes"
+
+# The bindings discovery reads are the ones left after every statement
+# that definitely runs: a del in a finally block removes the class, a
+# del in a try body may remove it and cannot be vouched for, an alias
+# keeps the class when the original name is deleted, and a walrus a
+# constant short-circuit makes unreachable never binds -- while one
+# that does run replaces the class.
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+try:
+    pass
+finally:
+    del SparrowTest
+EOF
+commit
+refuses "a new hand whose test class is deleted in a finally block is refused" hand-contract
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+try:
+    del SparrowTest
+except Exception:
+    pass
+EOF
+commit
+refuses "a new hand whose test class may be deleted in a try body is refused" hand-contract
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class Cases(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+Alias = Cases
+del Cases
+EOF
+commit
+passes "a new hand whose test class survives under an alias passes"
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+False and (SparrowTest := None)
+EOF
+commit
+passes "a new hand whose test class a short-circuited walrus never replaces passes"
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+True and (SparrowTest := None)
+EOF
+commit
+refuses "a new hand whose test class a walrus replaces is refused" hand-contract
+
+# Only a bare pass-through load_tests is proven: one that clears the
+# suite in place and returns the same object discovers zero cases, so
+# it earns no credit. load_tests = None is no hook at all.
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+def load_tests(loader, tests, pattern):
+    tests._tests.clear()
+    return tests
+EOF
+commit
+refuses "a new hand whose load_tests clears the suite is refused" hand-contract
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+load_tests = None
+EOF
+commit
+passes "a new hand whose load_tests is None passes"
+
+# A sibling support module may re-export unittest's own base under
+# another name; deriving from it counts. Replacing that name in the
+# support module afterwards exports the replacement, not the base.
+branch
+hand_sparrow
+rm "$fx/hands/tests/test_sparrow.py"
+mkdir -p "$fx/hands/tests/sparrow"
+printf '' >"$fx/hands/tests/sparrow/__init__.py"
+printf 'from unittest import TestCase as Base\n' \
+  >"$fx/hands/tests/sparrow/support.py"
+cat >"$fx/hands/tests/sparrow/test_sparrow.py" <<'EOF'
+from .support import Base
+
+
+class SparrowTest(Base):
+    def test_ok(self):
+        pass
+EOF
+commit
+passes "a new hand deriving from a sibling re-export of TestCase passes"
+
+branch
+hand_sparrow
+rm "$fx/hands/tests/test_sparrow.py"
+mkdir -p "$fx/hands/tests/sparrow"
+printf '' >"$fx/hands/tests/sparrow/__init__.py"
+cat >"$fx/hands/tests/sparrow/support.py" <<'EOF'
+from unittest import TestCase as Base
+
+Base = object
+EOF
+cat >"$fx/hands/tests/sparrow/test_sparrow.py" <<'EOF'
+from .support import Base
+
+
+class SparrowTest(Base):
+    def test_ok(self):
+        pass
+EOF
+commit
+refuses "a new hand deriving from a replaced re-export is refused" hand-contract
+
+# Inside the class body, an alias takes the kind of the module name it
+# names, and a property is not a callable the loader collects.
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+helper = None
+
+
+class SparrowTest(unittest.TestCase):
+    test_ok = helper
+EOF
+commit
+refuses "a new hand whose test is aliased to a module None is refused" hand-contract
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    @property
+    def test_ok(self):
+        pass
+EOF
+commit
+refuses "a new hand whose only test is a property is refused" hand-contract
+
+# Bases are the objects they name, not their spelling: X and Y bound
+# to one pair of plain classes before Left and another pair before
+# Right are four classes, so Right's non-callable override precedes
+# the test it suppresses and discovery finds no case.
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class A(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+class P1:
+    pass
+
+
+class P2:
+    pass
+
+
+X = P1
+Y = P2
+
+
+class Left(A, X, Y):
+    pass
+
+
+class P3:
+    pass
+
+
+class P4:
+    pass
+
+
+X = P3
+Y = P4
+
+
+class Right(A, Y, X):
+    test_ok = None
+
+
+class Cases(Left, Right):
+    pass
+
+
+del A, Left, Right
+EOF
+commit
+refuses "a new hand whose bases are rebound between subclasses is refused" hand-contract
+
+# A hierarchy Python cannot build earns no credit: an inconsistent
+# order, and TestCase before IsolatedAsyncioTestCase, which derives
+# from it. The reversed order is a real class and passes.
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class A(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+class X:
+    pass
+
+
+class Y:
+    pass
+
+
+class Left(A, X, Y):
+    pass
+
+
+class Right(A, Y, X):
+    test_ok = None
+
+
+class Cases(Left, Right):
+    pass
+
+
+del A, Left, Right
+EOF
+commit
+refuses "a new hand whose test hierarchy is inconsistent is refused" hand-contract
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase, unittest.IsolatedAsyncioTestCase):
+    def test_ok(self):
+        pass
+EOF
+commit
+refuses "a new hand with TestCase before IsolatedAsyncioTestCase is refused" hand-contract
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.IsolatedAsyncioTestCase, unittest.TestCase):
+    def test_ok(self):
+        pass
+EOF
+commit
+passes "a new hand with IsolatedAsyncioTestCase before TestCase passes"
+
+# A package load_tests stops discovery descending: the hook is handed
+# only the package __init__'s own tests, so a test in a descendant
+# module earns nothing, one in the __init__ itself still counts, and
+# a nested package's hook does not stop a reachable sibling counting.
+branch
+hand_sparrow
+rm "$fx/hands/tests/test_sparrow.py"
+mkdir -p "$fx/hands/tests/sparrow"
+cat >"$fx/hands/tests/sparrow/__init__.py" <<'EOF'
+def load_tests(loader, suite, pattern):
+    return suite
+EOF
+cat >"$fx/hands/tests/sparrow/test_cases.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+EOF
+commit
+refuses "a new hand whose package load_tests hides its only test is refused" hand-contract
+
+branch
+hand_sparrow
+rm "$fx/hands/tests/test_sparrow.py"
+mkdir -p "$fx/hands/tests/sparrow"
+cat >"$fx/hands/tests/sparrow/__init__.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+def load_tests(loader, suite, pattern):
+    return suite
+EOF
+commit
+passes "a new hand whose package load_tests returns its own test passes"
+
+branch
+hand_sparrow
+rm "$fx/hands/tests/test_sparrow.py"
+mkdir -p "$fx/hands/tests/sparrow/nested"
+printf '' >"$fx/hands/tests/sparrow/__init__.py"
+cat >"$fx/hands/tests/sparrow/nested/__init__.py" <<'EOF'
+def load_tests(loader, suite, pattern):
+    return suite
+EOF
+cat >"$fx/hands/tests/sparrow/nested/test_cases.py" <<'EOF'
+import unittest
+
+
+class NestedTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+EOF
+cat >"$fx/hands/tests/sparrow/test_cases.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+EOF
+commit
+passes "a new hand with a nested load_tests and a sibling test passes"
+
+# The loader rejects a hyphenated module name before matching
+# test*.py, so a test file spelled that way holds no discoverable
+# test however many cases it defines.
+branch
+hand_sparrow
+rm "$fx/hands/tests/test_sparrow.py"
+mkdir -p "$fx/hands/tests/sparrow"
+printf '' >"$fx/hands/tests/sparrow/__init__.py"
+cat >"$fx/hands/tests/sparrow/test_cases-old.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+EOF
+commit
+refuses "a new hand whose only test file is hyphenated is refused" hand-contract
+
 # A test file that ast.parse accepts but py_compile rejects (a bare
 # return) is refused once, for not parsing -- not again for holding
 # no test.
