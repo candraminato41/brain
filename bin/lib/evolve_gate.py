@@ -834,11 +834,69 @@ def _test_file(copy: Path, name: str) -> Path | None:
     return None
 
 
-#: unittest's own test bases, mapped to whether an async test_* on them
+#: unittest's own test bases, mapped to whether an async test on them
 #: really runs: only IsolatedAsyncioTestCase awaits it; on a plain
 #: TestCase the coroutine is created, never awaited, and the case passes
 #: without its body running.
 _TESTCASE_ROOTS = {"TestCase": False, "IsolatedAsyncioTestCase": True}
+
+#: A module-level binding, as (kind, value): "class" -> the ClassDef,
+#: "from" -> (module or None, original name, relative level), "module"
+#: -> the dotted module name, "other" -> the FunctionDef when a def
+#: bound the name, else None, and "gone" -> None after a del. The count
+#: follows bindings, not declarations: a name rebound after its class
+#: was defined is not in the namespace discovery reads, and a base is
+#: the binding in force where the subclass is defined, not the one
+#: left at the end of the module.
+_Binding = tuple[str, object]
+
+
+def _statements(body: list[ast.stmt]) -> list[ast.stmt]:
+    """BODY with statically decidable branches flattened: the branch
+    an `if True:` / `if False:` would take at runtime, in place. A
+    class under a condition that cannot be decided from the source
+    never enters, as discovery may never see it."""
+    flat: list[ast.stmt] = []
+    for node in body:
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Constant):
+            flat.extend(_statements(node.body if node.test.value
+                                    else node.orelse))
+        else:
+            flat.append(node)
+    return flat
+
+
+def _target_names(target: ast.expr) -> list[str]:
+    """The names TARGET binds."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [name for elt in target.elts
+                for name in _target_names(elt)]
+    if isinstance(target, ast.Starred):
+        return _target_names(target.value)
+    return []
+
+
+def _walruses(node: ast.AST) -> list[ast.NamedExpr]:
+    """The walrus bindings NODE makes in its own scope: not the ones
+    inside a nested function, class, or lambda body, but the ones in
+    their decorators, bases, and defaults, which run here."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        parts: list[ast.AST] = [*node.decorator_list,
+                                *node.args.defaults,
+                                *(d for d in node.args.kw_defaults if d)]
+    elif isinstance(node, ast.ClassDef):
+        parts = [*node.decorator_list, *node.bases,
+                 *(kw.value for kw in node.keywords)]
+    elif isinstance(node, ast.Lambda):
+        parts = [*node.args.defaults,
+                 *(d for d in node.args.kw_defaults if d)]
+    elif isinstance(node, ast.NamedExpr):
+        return [node, *_walruses(node.value)]
+    else:
+        parts = list(ast.iter_child_nodes(node))
+    return [walrus for part in parts for walrus in _walruses(part)]
 
 
 @dataclass
@@ -846,18 +904,19 @@ class _TestFile:
     """One parsed file of a hand's test, read as data, never run."""
     path: Path
     tree: ast.Module
-    # local name -> (dotted module it was imported as, line of the import)
-    modules: dict[str, tuple[str, int]] = field(default_factory=dict)
-    # local name -> (module or None, original name, relative level, line)
-    from_imports: dict[str, tuple[str | None, str, int, int]] = \
-        field(default_factory=dict)
-    # top-level class name -> its definition (the last one wins, as at runtime)
-    classes: dict[str, ast.ClassDef] = field(default_factory=dict)
-    # Names still bound at the end of the module to a class defined there
-    # (the definition) or imported there (None); a later del or rebinding
-    # removes the name, and a class nested in a function or under a
-    # condition never enters it.
-    namespace: dict[str, ast.ClassDef | None] = field(default_factory=dict)
+    # (position, name, binding) for every top-level binding, in order
+    events: list[tuple[tuple[int, int], str, _Binding]] = \
+        field(default_factory=list)
+    # name -> the binding left at the end of the module
+    final: dict[str, _Binding] = field(default_factory=dict)
+
+    def binding_at(self, name: str,
+                   pos: tuple[int, int]) -> _Binding | None:
+        """The binding of NAME in force just before POS, or None."""
+        for event_pos, event_name, binding in reversed(self.events):
+            if event_name == name and event_pos < pos:
+                return binding
+        return None
 
 
 def _parse_test_file(path: Path) -> _TestFile | None:
@@ -869,52 +928,121 @@ def _parse_test_file(path: Path) -> _TestFile | None:
     except (OSError, SyntaxError, ValueError):
         return None
     parsed = _TestFile(path=path, tree=tree)
-    for node in tree.body:
+    for node in _statements(tree.body):
+        pos = (node.lineno, node.col_offset)
+        bindings: list[tuple[str, _Binding]] = []
         if isinstance(node, ast.ClassDef):
-            parsed.classes[node.name] = node
-            parsed.namespace[node.name] = node
+            bindings.append((node.name, ("class", node)))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bindings.append((node.name, ("other", node)))
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 local = alias.asname or alias.name.split(".")[0]
                 dotted = alias.name if alias.asname else local
-                parsed.modules[local] = (dotted, node.lineno)
-                parsed.namespace.pop(local, None)
+                bindings.append((local, ("module", dotted)))
         elif isinstance(node, ast.ImportFrom):
             for alias in node.names:
-                if alias.name == "*":
-                    continue
-                local = alias.asname or alias.name
-                parsed.from_imports[local] = \
-                    (node.module, alias.name, node.level, node.lineno)
-                # An imported name sits in the module namespace, where
-                # discovery finds it if it is a TestCase subclass.
-                parsed.namespace[local] = None
+                if alias.name != "*":
+                    # An imported name sits in the module namespace,
+                    # where discovery finds it if it is a TestCase
+                    # subclass.
+                    bindings.append((alias.asname or alias.name,
+                                     ("from", (node.module, alias.name,
+                                               node.level))))
         elif isinstance(node, ast.Delete):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    parsed.namespace.pop(target.id, None)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) \
-                else [node.target]
-            for target in targets:
-                if isinstance(target, ast.Name):
-                    parsed.namespace.pop(target.id, None)
+            bindings.extend((name, ("gone", None))
+                            for target in node.targets
+                            for name in _target_names(target))
+        elif isinstance(node, ast.Assign):
+            bindings.extend((name, ("other", None))
+                            for target in node.targets
+                            for name in _target_names(target))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            bindings.extend((name, ("other", None))
+                            for name in _target_names(node.target))
+        elif isinstance(node, ast.AugAssign):
+            bindings.extend((name, ("other", None))
+                            for name in _target_names(node.target))
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            bindings.extend((name, ("other", None))
+                            for name in _target_names(node.target))
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            bindings.extend((name, ("other", None))
+                            for item in node.items if item.optional_vars
+                            for name in _target_names(item.optional_vars))
+        parsed.events.extend((pos, name, binding)
+                             for name, binding in bindings)
+        parsed.events.extend(
+            ((walrus.lineno, walrus.col_offset), walrus.target.id,
+             ("other", None)) for walrus in _walruses(node))
+    parsed.events.sort(key=lambda event: event[0])
+    for _pos, name, binding in parsed.events:
+        parsed.final[name] = binding
     return parsed
+
+
+def _load_tests_proven(node: ast.FunctionDef) -> bool:
+    """Whether a load_tests definition provably returns the suite it
+    was handed (possibly with more added), so the classes discovery
+    would find still run. One returning anything else -- an empty
+    suite above all -- replaces that suite with runtime behaviour the
+    static count cannot vouch for."""
+    args = [*node.args.posonlyargs, *node.args.args]
+    if len(args) < 2:
+        return False
+    suite = args[1].arg
+    returns: list[ast.Return] = []
+    rebound = False
+    stack: list[ast.AST] = list(node.body)
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(item, ast.Return):
+            returns.append(item)
+        elif isinstance(item, ast.Assign):
+            rebound = rebound or any(
+                suite in _target_names(target) for target in item.targets)
+        elif isinstance(item, (ast.AnnAssign, ast.AugAssign)):
+            rebound = rebound or suite in _target_names(item.target)
+        elif isinstance(item, (ast.For, ast.AsyncFor)):
+            rebound = rebound or suite in _target_names(item.target)
+        elif isinstance(item, (ast.With, ast.AsyncWith)):
+            rebound = rebound or any(
+                item.optional_vars
+                and suite in _target_names(item.optional_vars)
+                for item in item.items)
+        elif isinstance(item, ast.Delete):
+            rebound = rebound or any(
+                suite in _target_names(target) for target in item.targets)
+        elif isinstance(item, ast.NamedExpr):
+            rebound = rebound or item.target.id == suite
+        stack.extend(ast.iter_child_nodes(item))
+    body = _statements(node.body)
+    return not rebound and bool(returns) and all(
+        isinstance(ret.value, ast.Name) and ret.value.id == suite
+        for ret in returns) and isinstance(body[-1], ast.Return)
 
 
 class _HandTests:
     """The static shape of one new hand's test: which top-level classes
-    derive from unittest.TestCase, and which test_* names each holds,
-    its own and inherited. Bases are followed through local classes and
-    through imports that resolve to a file under hands/tests (the
-    sibling support module the existing hands keep their Scratch in);
-    a base that cannot be followed that way earns no credit, so a plain
-    class, however it is dressed, holds no test."""
+    derive from unittest.TestCase, and which test names each holds,
+    its own and inherited, under unittest's default `test` prefix.
+    Bases are followed through local classes and through imports that
+    resolve to a file under hands/tests (the sibling support module
+    the existing hands keep their Scratch in); a base that cannot be
+    followed that way earns no credit, so a plain class, however it is
+    dressed, holds no test."""
 
     def __init__(self, tests_dir: Path, files: list[_TestFile]):
         self.tests_dir = tests_dir
         self.files = {parsed.path: parsed for parsed in files}
-        self._lineage: dict[tuple[Path, str], bool | None] = {}
+        self._lineage: dict[tuple[Path, int], bool | None] = {}
+        self._own: dict[int, dict[str, str]] = {}
+        self._mro: dict[tuple[Path, int],
+                        list[tuple[_TestFile, ast.ClassDef]]] = {}
+        self._effective: dict[tuple[Path, int], dict[str, str]] = {}
 
     def _module_file(self, start: Path, module: str | None,
                      level: int) -> Path | None:
@@ -949,34 +1077,59 @@ class _HandTests:
             self.files[path] = parsed
         return self.files[path]
 
-    def _imported_class(self, parsed: _TestFile,
-                        local: str) -> tuple[_TestFile, ast.ClassDef] | None:
-        """The class a from-imported name in PARSED brings in, when its
-        module resolves under hands/tests and defines it at top level."""
-        module, original, level, _line = parsed.from_imports[local]
-        path = self._module_file(parsed.path, module, level)
-        if path is None:
+    def _exported_class(
+            self, parsed: _TestFile, name: str,
+            seen: frozenset[tuple[Path, str]] = frozenset()
+    ) -> tuple[_TestFile, ast.ClassDef] | None:
+        """The class NAME is bound to at the end of PARSED, following a
+        re-export through another module under hands/tests. A name
+        replaced there -- `Cases = object` after the class -- exports
+        what replaced it, which is no class this count can follow."""
+        key = (parsed.path, name)
+        if key in seen:
             return None
-        target = self._file(path)
-        if target is None or original not in target.classes:
+        binding = parsed.final.get(name)
+        if binding is None:
             return None
-        return target, target.classes[original]
+        kind, value = binding
+        if kind == "class":
+            return parsed, value  # type: ignore[return-value]
+        if kind == "from":
+            module, original, level = value  # type: ignore[misc]
+            path = self._module_file(parsed.path, module, level)
+            target = self._file(path) if path is not None else None
+            if target is not None:
+                return self._exported_class(target, original,
+                                            seen | {key})
+        return None
 
-    def _resolve_base(self, parsed: _TestFile, base: ast.expr,
-                      before: int) -> tuple[_TestFile, ast.ClassDef] | None:
-        """The class definition BASE names, when it is a local class or
-        an import that resolves under hands/tests. Only a definition or
-        import above the subclass (BEFORE its line) can be its base;
-        one below it is a NameError when the module loads."""
+    def _resolve_base(
+            self, parsed: _TestFile, base: ast.expr,
+            pos: tuple[int, int]
+    ) -> tuple[tuple[_TestFile, ast.ClassDef] | None, bool]:
+        """(the class definition BASE names, whether BASE resolves
+        inside the tests tree). The binding in force at POS -- the
+        subclass definition -- decides: a base deleted or replaced
+        after the subclass still was its base, and one replaced before
+        it never was. A base resolving inside the tree is judged by
+        what it resolves to, even when it is spelled TestCase."""
         if isinstance(base, ast.Name):
-            node = parsed.classes.get(base.id)
-            if node is not None and node.lineno < before and \
-                    parsed.namespace.get(base.id) is node:
-                return parsed, node
-            if base.id in parsed.from_imports and \
-                    parsed.from_imports[base.id][3] < before:
-                return self._imported_class(parsed, base.id)
-            return None
+            binding = parsed.binding_at(base.id, pos)
+            if binding is None:
+                return None, False
+            kind, value = binding
+            if kind == "class":
+                return (parsed, value), True  # type: ignore[return-value]
+            if kind == "from":
+                module, original, level = value  # type: ignore[misc]
+                path = self._module_file(parsed.path, module, level)
+                if path is None:
+                    return None, False
+                target = self._file(path)
+                if target is None:
+                    return None, True
+                return self._exported_class(target, original), True
+            return None, False
         if isinstance(base, ast.Attribute):
             parts = []
             node: ast.expr = base
@@ -984,64 +1137,67 @@ class _HandTests:
                 parts.append(node.attr)
                 node = node.value
             if not isinstance(node, ast.Name):
-                return None
+                return None, False
             *module_parts, class_name = reversed(parts)
-            if node.id in parsed.modules and \
-                    parsed.modules[node.id][1] < before:
-                module = ".".join([parsed.modules[node.id][0],
-                                   *module_parts])
+            binding = parsed.binding_at(node.id, pos)
+            if binding is None:
+                return None, False
+            kind, value = binding
+            if kind == "module":
+                module = ".".join([value, *module_parts])  # type: ignore[list-item]
                 path = self._module_file(parsed.path, module, 0)
-            elif node.id in parsed.from_imports and \
-                    parsed.from_imports[node.id][3] < before:
-                imported, original, level, _line = \
-                    parsed.from_imports[node.id]
+            elif kind == "from":
+                imported, original, level = value  # type: ignore[misc]
                 dotted = ".".join(p for p in (imported, original) if p)
                 module = ".".join([dotted, *module_parts])
                 path = self._module_file(parsed.path, module, level)
             else:
-                return None
+                return None, False
             if path is None:
-                return None
+                return None, False
             target = self._file(path)
-            if target is None or class_name not in target.classes:
-                return None
-            return target, target.classes[class_name]
+            if target is None:
+                return None, True
+            return self._exported_class(target, class_name), True
         if isinstance(base, ast.Subscript):
-            return self._resolve_base(parsed, base.value, before)
-        return None
+            return self._resolve_base(parsed, base.value, pos)
+        return None, False
 
     def _base_lineage(self, parsed: _TestFile, base: ast.expr,
-                      before: int) -> bool | None:
+                      pos: tuple[int, int]) -> bool | None:
         """Whether BASE derives from unittest.TestCase: False for a
-        plain TestCase lineage, True when an async test_* on it would
-        be awaited (IsolatedAsyncioTestCase lineage), None when it
-        cannot be followed to an answer. A base that resolves inside
-        the tests tree is judged by what it resolves to, even when it
-        is spelled TestCase. One that does not resolve is taken at its
-        word only when it is spelled TestCase or
-        IsolatedAsyncioTestCase, imported or as an imported module's
-        attribute -- that is how a test base from another library is
-        spelled; an alias renaming something else to TestCase is not."""
-        found = self._resolve_base(parsed, base, before)
+        plain TestCase lineage, True when an async test on it would be
+        awaited (IsolatedAsyncioTestCase lineage), None when it cannot
+        be followed to an answer. A base that does not resolve inside
+        the tests tree is taken at its word only when it is spelled
+        TestCase or IsolatedAsyncioTestCase, imported or as an
+        imported module's attribute -- that is how a test base from
+        another library is spelled; an alias renaming something else
+        to TestCase, or an import replaced before the subclass, is
+        not."""
+        found, inside = self._resolve_base(parsed, base, pos)
         if found is not None:
             return self._lineage_of(*found)
-        if isinstance(base, ast.Name) and base.id in parsed.from_imports:
-            module, original, _level, line = parsed.from_imports[base.id]
-            if line < before and original in _TESTCASE_ROOTS and \
-                    (module == "unittest" or base.id == original):
-                return _TESTCASE_ROOTS[original]
+        if inside:
+            return None
+        if isinstance(base, ast.Name):
+            binding = parsed.binding_at(base.id, pos)
+            if binding is not None and binding[0] == "from":
+                module, original, _level = binding[1]  # type: ignore[misc]
+                if original in _TESTCASE_ROOTS and \
+                        (module == "unittest" or base.id == original):
+                    return _TESTCASE_ROOTS[original]
         if isinstance(base, ast.Attribute) and base.attr in _TESTCASE_ROOTS:
             root: ast.expr = base
             while isinstance(root, ast.Attribute):
                 root = root.value
-            if isinstance(root, ast.Name) and (
-                    (root.id in parsed.modules
-                     and parsed.modules[root.id][1] < before)
-                    or (root.id in parsed.from_imports
-                        and parsed.from_imports[root.id][3] < before)):
-                return _TESTCASE_ROOTS[base.attr]
+            if isinstance(root, ast.Name):
+                binding = parsed.binding_at(root.id, pos)
+                if binding is not None and \
+                        binding[0] in ("module", "from"):
+                    return _TESTCASE_ROOTS[base.attr]
         if isinstance(base, ast.Subscript):
-            return self._base_lineage(parsed, base.value, before)
+            return self._base_lineage(parsed, base.value, pos)
         return None
 
     def _lineage_of(self, parsed: _TestFile,
@@ -1049,13 +1205,14 @@ class _HandTests:
         """Whether the top-level class NODE in PARSED derives from
         unittest.TestCase, following its bases; None when no base can
         be followed to an answer. Cycles answer None."""
-        key = (parsed.path, node.name)
+        key = (parsed.path, id(node))
         if key in self._lineage:
             return self._lineage[key]
         self._lineage[key] = None  # a cycle back here earns no credit
         answer: bool | None = None
+        pos = (node.lineno, node.col_offset)
         for base in node.bases:
-            lineage = self._base_lineage(parsed, base, node.lineno)
+            lineage = self._base_lineage(parsed, base, pos)
             if lineage is not None:
                 # One TestCase base is enough; async runs if any base
                 # in the lineage awaits it.
@@ -1063,101 +1220,268 @@ class _HandTests:
         self._lineage[key] = answer
         return answer
 
-    def _own_tests(self, node: ast.ClassDef) -> tuple[set[str], set[str]]:
-        """The (sync, async) test_* names NODE's own body holds. A
-        test_* assigned a callable counts as discovery counts it; one
-        assigned anything else does not."""
-        sync: set[str] = set()
-        async_: set[str] = set()
-        for item in node.body:
-            if isinstance(item, ast.FunctionDef) and \
-                    item.name.startswith("test_"):
-                sync.add(item.name)
-            elif isinstance(item, ast.AsyncFunctionDef) and \
-                    item.name.startswith("test_"):
-                async_.add(item.name)
-            elif isinstance(item, ast.Assign) and isinstance(
-                    item.value, (ast.Lambda, ast.Name, ast.Attribute)):
-                for target in item.targets:
-                    if isinstance(target, ast.Name) and \
-                            target.id.startswith("test_"):
-                        sync.add(target.id)
-        return sync, async_
+    def _own_bindings(self, node: ast.ClassDef) -> dict[str, str]:
+        """NODE's own class-body bindings, in source order, as "sync",
+        "async", or "dead": a test name overwritten with a non-callable
+        is dead, one aliased to an earlier method keeps that method's
+        kind, and a deleted name is removed, re-exposing any inherited
+        binding the way attribute lookup would."""
+        if id(node) in self._own:
+            return self._own[id(node)]
+        bindings: dict[str, str] = {}
 
-    def _held_names(self, parsed: _TestFile, node: ast.ClassDef,
-                    async_runs: bool,
-                    seen: frozenset[tuple[Path, str]]) -> set[str]:
-        """The test_* names NODE holds, its own and the ones inherited
-        through bases that resolve inside the tests tree. An async
-        test_* counts only where it would be awaited."""
-        key = (parsed.path, node.name)
-        if key in seen:
-            return set()
-        seen = seen | {key}
-        sync, async_ = self._own_tests(node)
-        names = set(sync)
-        if async_runs:
-            names |= async_
-        for base in node.bases:
-            found = self._resolve_base(parsed, base, node.lineno)
-            if found is not None and self._lineage_of(*found) is not None:
-                names |= self._held_names(found[0], found[1],
-                                          async_runs, seen)
-        return names
+        def assigned(value: ast.expr) -> str:
+            if isinstance(value, ast.Lambda):
+                return "sync"
+            if isinstance(value, ast.Name):
+                # An alias to a method defined above keeps its kind;
+                # a name this body never bound is taken for the
+                # callable it presumably names outside the class.
+                return bindings.get(value.id, "sync")
+            if isinstance(value, ast.Attribute):
+                return "sync"
+            return "dead"
+
+        for item in _statements(node.body):
+            if isinstance(item, ast.FunctionDef):
+                bindings[item.name] = "sync"
+            elif isinstance(item, ast.AsyncFunctionDef):
+                bindings[item.name] = "async"
+            elif isinstance(item, ast.ClassDef):
+                # A nested class is callable, so the loader would
+                # select a test-named one as a test method.
+                bindings[item.name] = "sync"
+            elif isinstance(item, ast.Assign):
+                kind = assigned(item.value)
+                for target in item.targets:
+                    for name in _target_names(target):
+                        bindings[name] = kind
+            elif isinstance(item, ast.AnnAssign) and \
+                    item.value is not None:
+                kind = assigned(item.value)
+                for name in _target_names(item.target):
+                    bindings[name] = kind
+            elif isinstance(item, ast.AugAssign):
+                for name in _target_names(item.target):
+                    bindings[name] = "dead"
+            elif isinstance(item, ast.Delete):
+                for target in item.targets:
+                    for name in _target_names(target):
+                        bindings.pop(name, None)
+            elif isinstance(item, (ast.For, ast.AsyncFor)):
+                for name in _target_names(item.target):
+                    bindings[name] = "dead"
+            elif isinstance(item, (ast.With, ast.AsyncWith)):
+                for with_item in item.items:
+                    if with_item.optional_vars:
+                        for name in _target_names(
+                                with_item.optional_vars):
+                            bindings[name] = "dead"
+            elif isinstance(item, ast.Import):
+                for alias in item.names:
+                    bindings[alias.asname
+                             or alias.name.split(".")[0]] = "dead"
+            elif isinstance(item, ast.ImportFrom):
+                for alias in item.names:
+                    if alias.name != "*":
+                        bindings[alias.asname or alias.name] = "sync"
+            for walrus in _walruses(item):
+                bindings[walrus.target.id] = "dead"
+        self._own[id(node)] = bindings
+        return bindings
+
+    def _linearize(self, parsed: _TestFile,
+                   node: ast.ClassDef) -> list[tuple[_TestFile,
+                                                     ast.ClassDef]]:
+        """NODE's method resolution order over the bases that resolve
+        inside the tests tree, C3 as Python computes it, each class
+        once: a shared ancestor in an inheritance diamond is visited
+        once, not once per path, so counting stays bounded by the
+        classes there are. An inconsistent or cyclic hierarchy falls
+        back to a deduplicated depth-first walk."""
+        key = (parsed.path, id(node))
+        if key in self._mro:
+            return self._mro[key]
+        by_key: dict[tuple[Path, int], tuple[_TestFile, ast.ClassDef]] = {}
+        cache: dict[object, list[object]] = {}
+
+        def bases_of(owner: tuple[_TestFile, ast.ClassDef]) -> list[object]:
+            owner_file, owner_node = owner
+            pos = (owner_node.lineno, owner_node.col_offset)
+            keys: list[object] = []
+            for base in owner_node.bases:
+                found, _inside = self._resolve_base(owner_file, base, pos)
+                if found is None:
+                    # An unresolved base still holds its place in the
+                    # order, it just contributes no bindings.
+                    keys.append(("outside", ast.dump(base)))
+                else:
+                    found_key = (found[0].path, id(found[1]))
+                    by_key[found_key] = found
+                    keys.append(found_key)
+            return keys
+
+        def linearize(owner_key: object,
+                      owner: tuple[_TestFile, ast.ClassDef],
+                      visiting: frozenset[object]) -> list[object]:
+            if owner_key in cache:
+                return cache[owner_key]
+            if owner_key in visiting:
+                raise ValueError("cyclic bases")
+            base_keys = bases_of(owner)
+            sequences = [linearize(base_key, by_key[base_key],
+                                   visiting | {owner_key})
+                         if base_key in by_key else [base_key]
+                         for base_key in base_keys]
+            sequences.append(list(base_keys))
+            merged: list[object] = []
+            while any(sequences):
+                for sequence in sequences:
+                    if sequence and not any(
+                            sequence[0] in other[1:]
+                            for other in sequences):
+                        head = sequence[0]
+                        break
+                else:
+                    raise ValueError("inconsistent bases")
+                merged.append(head)
+                sequences = [[item for item in sequence if item != head]
+                             for sequence in sequences]
+            result = [owner_key, *merged]
+            cache[owner_key] = result
+            return result
+
+        by_key[key] = (parsed, node)
+        try:
+            order = linearize(key, (parsed, node), frozenset())
+            result = [by_key[item] for item in order if item in by_key]  # type: ignore[index]
+        except ValueError:
+            result = []
+            seen: set[tuple[Path, int]] = set()
+            stack = [(parsed, node)]
+            while stack:
+                owner = stack.pop()
+                owner_key = (owner[0].path, id(owner[1]))
+                if owner_key in seen:
+                    continue
+                seen.add(owner_key)
+                result.append(owner)
+                pos = (owner[1].lineno, owner[1].col_offset)
+                found_bases = [self._resolve_base(owner[0], base, pos)[0]
+                               for base in owner[1].bases]
+                stack.extend(found for found in reversed(found_bases)
+                             if found is not None)
+        self._mro[key] = result
+        return result
 
     def _held_tests(self, parsed: _TestFile, node: ast.ClassDef) -> int:
-        """How many test_* names NODE holds when it derives from
-        unittest.TestCase; 0 when it does not or cannot be shown to."""
+        """How many tests NODE holds when it derives from
+        unittest.TestCase; 0 when it does not or cannot be shown to.
+        The effective bindings are its own over its ancestors' in
+        method resolution order -- a plain mixin ancestor supplies
+        tests to a TestCase subclass, and a non-callable override in
+        the subclass suppresses an inherited test instead of
+        re-exposing it. With no named test the loader falls back to
+        an explicit runTest, so that counts as the one test it is."""
         lineage = self._lineage_of(parsed, node)
         if lineage is None:
             return 0
-        return len(self._held_names(parsed, node, lineage, frozenset()))
+        key = (parsed.path, id(node))
+        if key not in self._effective:
+            effective: dict[str, str] = {}
+            for _owner_file, owner_node in reversed(
+                    self._linearize(parsed, node)):
+                effective.update(self._own_bindings(owner_node))
+            self._effective[key] = effective
+        effective = self._effective[key]
+        named = [kind for name, kind in effective.items()
+                 if name.startswith("test") and kind in ("sync", "async")]
+        if named:
+            return sum(1 for kind in named
+                       if kind == "sync" or lineage)
+        run_test = effective.get("runTest")
+        return 1 if run_test == "sync" or \
+            (run_test == "async" and lineage) else 0
 
-    def count(self, loaded: list[_TestFile]) -> int:
+    def count(self, loaded: list[_TestFile],
+              package_init: Path | None = None) -> int | None:
         """The tests discovery would find in the LOADED files: every
         name left in a loaded module's namespace that is, or imports, a
-        TestCase subclass, holding its own and inherited test_* names.
-        A support module discovery never loads earns nothing by itself;
+        TestCase subclass, holding its own and inherited tests. A
+        support module discovery never loads earns nothing by itself;
         its classes count through the test module that derives from or
-        imports them, which is also how discovery reaches them."""
+        imports them, which is also how discovery reaches them. A
+        load_tests that does not provably return the suite it was
+        handed replaces that module's suite with one the static count
+        cannot vouch for -- in the package __init__ it replaces the
+        whole package's -- so that part counts as unknown: None when
+        nothing else proves a test held."""
         total = 0
+        unproven = False
         for parsed in loaded:
-            for name, node in parsed.namespace.items():
-                if node is not None:
-                    total += self._held_tests(parsed, node)
-                elif name in parsed.from_imports:
-                    found = self._imported_class(parsed, name)
+            binding = parsed.final.get("load_tests")
+            if binding is not None and binding[0] != "gone":
+                proven = binding[0] == "other" and isinstance(
+                    binding[1], ast.FunctionDef) and \
+                    _load_tests_proven(binding[1])
+                if not proven:
+                    if parsed.path == package_init:
+                        return None
+                    unproven = True
+                    continue
+            for name, name_binding in parsed.final.items():
+                if name_binding[0] == "class":
+                    total += self._held_tests(
+                        parsed, name_binding[1])  # type: ignore[arg-type]
+                elif name_binding[0] == "from":
+                    found = self._exported_class(parsed, name)
                     if found is not None:
                         total += self._held_tests(*found)
-        return total
+        if total:
+            return total
+        return None if unproven else 0
 
 
 def _hand_test_count(copy: Path, name: str) -> int | None:
     """How many tests hand NAME's test file (or test package) in COPY
-    holds, counted from the source, never by running it: the test_*
-    methods discovery would find on a top-level unittest.TestCase
-    subclass, its own and inherited. A test_* on a plain class, on a
-    class nested in a function or under a condition, or an async
-    test_* on a plain TestCase discovers no real case and earns no
-    credit, and neither does a module-level load_tests by itself --
-    what it returns is runtime behaviour, and one returning an empty
-    suite discovers zero cases. Files are parsed from their raw bytes,
-    so a BOM or a coding cookie is honoured the way py_compile honours
-    it. None when a file does not parse or cannot be read; the caller
-    refuses that too, so an unreadable count never passes as a test
-    held."""
+    holds, counted from the source, never by running it: the tests
+    discovery would find on a top-level unittest.TestCase subclass,
+    its own and inherited, under unittest's default `test` prefix. A
+    test on a plain class, on a class nested in a function or under a
+    condition that cannot be decided from the source, a class rebound
+    away before discovery reads the module, or an async test on a
+    plain TestCase discovers no real case and earns no credit, and
+    neither does a load_tests that replaces the suite with one the
+    static count cannot vouch for. Files are parsed from their raw
+    bytes, so a BOM or a coding cookie is honoured the way py_compile
+    honours it. None when a file does not parse or cannot be read, or
+    a load_tests leaves the count unknown; the caller refuses that
+    too, so an unreadable count never passes as a test held."""
     tests = copy / "hands" / "tests"
     single = tests / f"test_{name}.py"
+    package_init: Path | None = None
     if single.is_file():
         paths = [single]
         loaded = {single}
     elif (tests / name / "__init__.py").is_file():
-        paths = sorted((tests / name).rglob("*.py"))
-        # Discovery loads the package and its test modules; a sibling
-        # support module is reached only through them.
+        package = tests / name
+        package_init = package / "__init__.py"
+        paths = sorted(package.rglob("*.py"))
+        # Discovery loads the package and its test modules, recursing
+        # only into directories that are packages themselves; a
+        # sibling support module is reached only through them, and a
+        # nested directory without an __init__.py is not reached at
+        # all.
+        reachable = {package}
+        for directory in sorted(p for p in package.rglob("*")
+                                if p.is_dir()):
+            if directory.parent in reachable and \
+                    (directory / "__init__.py").is_file():
+                reachable.add(directory)
         loaded = {path for path in paths
-                  if path.name == "__init__.py"
-                  or path.name.startswith("test")}
+                  if path.parent in reachable
+                  and (path.name == "__init__.py"
+                       or path.name.startswith("test"))}
     else:
         return None
     parsed_files = []
@@ -1168,7 +1492,7 @@ def _hand_test_count(copy: Path, name: str) -> int | None:
         parsed_files.append(parsed)
     hand = _HandTests(tests, parsed_files)
     return hand.count([parsed for parsed in parsed_files
-                       if parsed.path in loaded])
+                       if parsed.path in loaded], package_init)
 
 def check_hands(copy: Path, changes: list[Change], base_tree: set[str],
                 sandbox: str, base_hand_rows: set[str]) -> tuple[list[Refusal], list[dict]]:
@@ -1221,11 +1545,13 @@ def check_hands(copy: Path, changes: list[Change], base_tree: set[str],
             refused.append(Refusal(RULE_HAND, f"new hand {name}'s test holds no test"))
         elif count is None and parses:
             # The entry file parses but a package sibling does not (or a
-            # file cannot be read): the count is unknown, and unknown is
-            # not a test held.
+            # file cannot be read, or a load_tests replaces the suite
+            # with one the static count cannot vouch for): the count is
+            # unknown, and unknown is not a test held.
             refused.append(Refusal(RULE_HAND,
                                    f"new hand {name}'s test cannot be counted: "
-                                   "a file in it does not parse or cannot be read"))
+                                   "a file in it does not parse or cannot be read, "
+                                   "or its load_tests replaces the suite"))
         entry = copy / "hands" / name
         if entry.is_file() and not entry.is_symlink() and name not in base_hand_rows:
             refused.append(Refusal(RULE_HAND,

@@ -979,6 +979,300 @@ printf 'def broken(\n' >"$fx/hands/tests/sparrow/broken.py"
 commit
 refuses "a new hand whose test package holds a broken sibling is refused" hand-contract
 
+# The count follows the bindings discovery would see, not declarations a
+# later statement replaced: a class rebound by a def, a for target, or a
+# with target is no longer in the module namespace, however many test_*
+# methods the class it replaced held.
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class ATest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+def ATest():
+    pass
+
+
+class BTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+for BTest in [object]:
+    pass
+
+
+class CTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+with open(__file__) as CTest:
+    pass
+EOF
+commit
+refuses "a new hand whose test classes are rebound away is refused" hand-contract
+
+# The same inside a class body: a test_* overwritten with a non-callable,
+# deleted, suppressed over an inherited test, or aliased to an async method
+# on a plain TestCase (never awaited) discovers no runnable case.
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class ATest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+    test_ok = None
+
+
+class BTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+    del test_ok
+
+
+class Mixin:
+    def test_ok(self):
+        pass
+
+
+class CTest(Mixin, unittest.TestCase):
+    test_ok = None
+
+
+class DTest(unittest.TestCase):
+    async def check(self):
+        pass
+
+    test_ok = check
+EOF
+commit
+refuses "a new hand whose tests are overwritten in the class body is refused" hand-contract
+
+# An import replaced before the subclass is defined is not the base the
+# subclass derives from, however it is spelled.
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+from unittest import TestCase
+
+TestCase = object
+
+
+class SparrowTest(TestCase):
+    def test_ok(self):
+        pass
+EOF
+commit
+refuses "a new hand deriving from a replaced TestCase import is refused" hand-contract
+
+# A load_tests beside a valid class replaces the default suite, so the
+# class earns no credit the static count can vouch for: one returning an
+# empty suite discovers zero cases and exits 0.
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite()
+EOF
+commit
+refuses "a new hand whose load_tests replaces the suite is refused" hand-contract
+
+# A support module's final binding is what an import brings in: a class
+# replaced there before the import is not a TestCase base.
+branch
+hand_sparrow
+rm "$fx/hands/tests/test_sparrow.py"
+mkdir -p "$fx/hands/tests/sparrow"
+printf '' >"$fx/hands/tests/sparrow/__init__.py"
+cat >"$fx/hands/tests/sparrow/support.py" <<'EOF'
+import unittest
+
+
+class Cases(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+Cases = object
+EOF
+cat >"$fx/hands/tests/sparrow/test_sparrow.py" <<'EOF'
+from .support import Cases
+
+
+class SparrowTest(Cases):
+    pass
+EOF
+commit
+refuses "a new hand deriving from a replaced support class is refused" hand-contract
+
+# Package discovery does not reach a nested directory without an
+# __init__.py, so a test module there holds no discoverable test.
+branch
+hand_sparrow
+rm "$fx/hands/tests/test_sparrow.py"
+mkdir -p "$fx/hands/tests/sparrow/nested"
+printf '' >"$fx/hands/tests/sparrow/__init__.py"
+cat >"$fx/hands/tests/sparrow/nested/test_cases.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+EOF
+commit
+refuses "a new hand whose test sits in a nested non-package is refused" hand-contract
+
+# The discoverable shapes those refusals must not swallow: a class under
+# if True, a base deleted after the subclass is defined (the subclass
+# still inherits its test), unittest's default test prefix, the runTest
+# fallback, a plain mixin supplying the test to a TestCase, an async
+# alias on IsolatedAsyncioTestCase, a load_tests that returns the suite
+# it was handed, and a nested package discovery does reach.
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+if True:
+    class SparrowTest(unittest.TestCase):
+        def test_ok(self):
+            pass
+EOF
+commit
+passes "a new hand whose TestCase sits under if True passes"
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class Base(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+class SparrowTest(Base):
+    pass
+
+
+del Base
+EOF
+commit
+passes "a new hand whose base is deleted after the subclass passes"
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def testOK(self):
+        pass
+EOF
+commit
+passes "a new hand whose test uses the default test prefix passes"
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def runTest(self):
+        pass
+EOF
+commit
+passes "a new hand whose test is only runTest passes"
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class Mixin:
+    def test_ok(self):
+        pass
+
+
+class SparrowTest(Mixin, unittest.TestCase):
+    pass
+EOF
+commit
+passes "a new hand whose test comes from a plain mixin passes"
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.IsolatedAsyncioTestCase):
+    async def check(self):
+        pass
+
+    test_ok = check
+EOF
+commit
+passes "a new hand whose async alias sits on IsolatedAsyncioTestCase passes"
+
+branch
+hand_sparrow
+cat >"$fx/hands/tests/test_sparrow.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+
+
+def load_tests(loader, tests, pattern):
+    return tests
+EOF
+commit
+passes "a new hand whose load_tests returns the suite passes"
+
+branch
+hand_sparrow
+rm "$fx/hands/tests/test_sparrow.py"
+mkdir -p "$fx/hands/tests/sparrow/nested"
+printf '' >"$fx/hands/tests/sparrow/__init__.py"
+printf '' >"$fx/hands/tests/sparrow/nested/__init__.py"
+cat >"$fx/hands/tests/sparrow/nested/test_cases.py" <<'EOF'
+import unittest
+
+
+class SparrowTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+EOF
+commit
+passes "a new hand whose test sits in a nested package passes"
+
 # A test file that ast.parse accepts but py_compile rejects (a bare
 # return) is refused once, for not parsing -- not again for holding
 # no test.
