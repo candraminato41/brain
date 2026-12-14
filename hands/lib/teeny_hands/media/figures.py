@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import urllib.error
 import urllib.parse
@@ -138,18 +139,30 @@ def portrait(name: str) -> Json:
     name = " ".join(str(name).split())[:MAX_NAME]
     if not name:
         return {"name": name, "why": "is no name"}
-    note = _folder() / f"{_key(name)}.json"
+    key = _key(name)
+    note = _folder() / f"{key}.json"
     now = hand.now()
     if note.is_file():
         try:
             kept = json.loads(note.read_text())
-        except ValueError:
+        except (OSError, ValueError):
             kept = None
-        if isinstance(kept, dict) and now - float(kept.get("at") or 0) < CACHE_DAYS * 86400:
-            if kept.get("why"):
+        # Only a note I could have written is read back: this name, a time
+        # that is a number and not ahead of now (a future note would never
+        # expire), and a photo file named for the key inside this folder.
+        # Anything else is a miss, and I look the name up again below.
+        at = kept.get("at") if isinstance(kept, dict) else None
+        if (isinstance(kept, dict) and kept.get("name") == name
+                and isinstance(at, (int, float)) and not isinstance(at, bool)
+                and math.isfinite(at) and 0 <= now - at < CACHE_DAYS * 86400):
+            if isinstance(kept.get("why"), str) and kept["why"]:
                 return {"name": name, "why": kept["why"]}
-            if kept.get("file") and (_folder() / kept["file"]).is_file():
-                return {"name": name, "title": kept.get("title") or name, "path": _folder() / kept["file"]}
+            file = kept.get("file")
+            if (isinstance(file, str)
+                    and file in {f"{key}.{ext}" for ext in ("png", "jpg", "webp")}
+                    and isinstance(kept.get("title", name), str)
+                    and (_folder() / file).is_file()):
+                return {"name": name, "title": kept.get("title") or name, "path": _folder() / file}
     found = _look_up(name)
     if found.get("why"):
         if not found.get("retry"):
