@@ -58,6 +58,8 @@ class CliTest(Scratch):
             "https://a.4cdn.org#",
             "https://user:pass@a.4cdn.org",
             "https://user@a.4cdn.org",
+            "https://@a.4cdn.org",
+            "https://:@a.4cdn.org",
         ):
             self.configure(CHAN_API_BASE=bad)
             with self.subTest(bad=bad), self.assertRaises(hand.HandError):
