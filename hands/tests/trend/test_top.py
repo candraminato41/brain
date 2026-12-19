@@ -198,6 +198,15 @@ class StoryTest(Scratch):
             got = top.story(cluster(7), 10)
         self.assertLessEqual(len(got["story"]["title"]), 300)
 
+    def test_a_story_whose_sources_were_cut_short_says_so(self):
+        # digg.posts could not read every source (sourcesTruncated): the
+        # story answer must carry that, or its source count reads as all.
+        meta = {"clusterUrlId": "s7", "title": "story 7", "topic": "ai",
+                "url": "https://digg.com/ai/s7", "count": 1, "sourcesTruncated": True}
+        with unittest.mock.patch.object(digg, "posts", return_value=(meta, [post("Ana", "on x")])):
+            got = top.story(cluster(7), 10)
+        self.assertTrue(got["story"]["sources_truncated"])
+
     def test_a_story_is_named_by_its_uuid(self):
         with self.assertRaises(hand.HandError):
             top.story("s7", 10)

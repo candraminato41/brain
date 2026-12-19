@@ -75,6 +75,21 @@ class PostsTest(Scratch):
         self.assertEqual([r["body"] for r in got], [f"text {i}" for i in range(45)])
         self.assertEqual([c["body"]["params"]["arguments"]["sourceOffset"] for c in self.calls()], [0, 20, 40])
 
+    def test_a_next_offset_that_does_not_advance_is_truncated_not_complete(self):
+        # Digg says there is a next page but names the offset just read:
+        # the walk stops there, so the sources in hand are not all of them
+        # and the meta must not read as a complete list.
+        page = {"story": {"id": cluster(9), "topic": "ai", "title": "story 9",
+                          "url": "https://digg.com/ai/s9"},
+                "sources": [{"kind": "x", "author": "Ana", "text": "on x",
+                             "url": "https://x.com/ana/status/1"}],
+                "nextSourceOffset": 0, "sourceLimitReached": False}
+        from unittest import mock
+        with mock.patch.object(digg, "call", return_value=page):
+            meta, got = digg.posts(cluster(9))
+        self.assertEqual(len(got), 1)
+        self.assertTrue(meta["sourcesTruncated"])
+
     def test_a_cluster_is_a_uuid_and_nothing_is_asked_otherwise(self):
         with self.assertRaises(hand.HandError):
             digg.posts("s7")

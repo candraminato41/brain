@@ -307,7 +307,10 @@ def posts(cluster: str) -> tuple[dict, list[dict]]:
         truncated = bool(page.get("sourceLimitReached"))
         nxt = page.get("nextSourceOffset")
         # An empty page or an offset that does not advance would loop for ever.
+        # Digg still named a next page, so what was read is cut short, not all.
         if not isinstance(nxt, int) or isinstance(nxt, bool) or not page["sources"] or nxt <= offset:
+            if nxt is not None:
+                truncated = True
             break
         if nxt > SOURCE_OFFSET_MAX:
             truncated = True

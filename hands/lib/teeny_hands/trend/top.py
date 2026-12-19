@@ -245,6 +245,10 @@ def story(cluster: str, most: int) -> Json:
             head[name] = cleaned
     if isinstance(meta.get("count"), int) and not isinstance(meta.get("count"), bool):
         head["sources"] = meta["count"]
+    if meta.get("sourcesTruncated"):
+        # Not every source could be read: the count above is what was
+        # read, not all there are, and the answer must say so.
+        head["sources_truncated"] = True
     for name in ("title", "topic"):
         if name in head and not _screened(head[name]):
             head.pop(name)
