@@ -71,6 +71,14 @@ class FiguresCacheTest(unittest.TestCase):
         self.assertTrue(found["why"].startswith("lookup failed"), found)
         self.assertTrue(self.lookups)
 
+    def test_a_deeply_nested_note_is_a_miss_not_a_crash(self):
+        folder = figures._folder()
+        key = figures._key("Nested Case")
+        (folder / f"{key}.json").write_text("[" * 10000 + "0" + "]" * 10000)
+        found = figures.portrait("Nested Case")
+        self.assertTrue(found["why"].startswith("lookup failed"), found)
+        self.assertTrue(self.lookups)
+
     def test_a_note_dated_ahead_of_now_is_a_miss_not_a_cache_that_never_expires(self):
         self.plant("Future Case", {"at": T0 + 10 * 365 * 86400, "name": "Future Case",
                                    "why": "is not a person"})

@@ -159,7 +159,9 @@ def portrait(name: str) -> Json:
     if note.is_file() and not note.is_symlink():
         try:
             kept = json.loads(note.read_text())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
+            # A note nested too deeply to parse is a miss like any other
+            # malformed note, never a crash before the fresh lookup.
             kept = None
         # Only a note I could have written is read back: a regular file in
         # this folder (never a link out of it), this name, a time inside
