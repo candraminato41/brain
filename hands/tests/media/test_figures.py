@@ -77,6 +77,42 @@ class FiguresCacheTest(unittest.TestCase):
         found = figures.portrait("Future Case")
         self.assertTrue(found["why"].startswith("lookup failed"), found)
 
+    def test_a_note_with_an_oversized_integer_time_is_a_miss_not_a_crash(self):
+        for at in (10**400, -(10**400)):
+            with self.subTest(at=at):
+                self.lookups.clear()
+                self.plant("Huge Case", {"at": at, "name": "Huge Case",
+                                         "why": "is not a person"})
+                found = figures.portrait("Huge Case")
+                self.assertTrue(found["why"].startswith("lookup failed"), found)
+                self.assertTrue(self.lookups)
+
+    def test_a_photo_that_is_a_link_out_of_the_folder_is_a_miss(self):
+        outside = self.root / "outside.png"
+        outside.write_bytes(PNG)
+        folder = figures._folder()
+        key = figures._key("Link Case")
+        note = {"at": T0, "name": "Link Case", "title": "Link Case",
+                "file": f"{key}.png"}
+        (folder / f"{key}.json").write_text(json.dumps(note))
+        (folder / f"{key}.png").symlink_to(outside)
+        found = figures.portrait("Link Case")
+        self.assertNotIn("path", found)
+        self.assertTrue(found["why"].startswith("lookup failed"), found)
+
+    def test_a_note_that_is_a_link_out_of_the_folder_is_never_followed(self):
+        victim = self.root / "victim.json"
+        victim.write_text(json.dumps({"at": T0, "name": "Note Link",
+                                      "why": "is not a person"}))
+        folder = figures._folder()
+        key = figures._key("Note Link")
+        (folder / f"{key}.json").symlink_to(victim)
+        found = figures.portrait("Note Link")
+        # The linked note is not read back, and the failed lookup's miss
+        # does not overwrite the link's target.
+        self.assertTrue(found["why"].startswith("lookup failed"), found)
+        self.assertEqual(json.loads(victim.read_text())["why"], "is not a person")
+
     def test_a_note_naming_a_file_outside_the_figures_folder_is_a_miss(self):
         outside = self.root / "outside.png"
         outside.write_bytes(PNG)
