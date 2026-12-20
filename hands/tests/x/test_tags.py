@@ -56,6 +56,15 @@ class TagsTest(Scratch):
             publish.post({"anchor": "hn:1", "text": "gm", "experiment": "²"})
         self.assertEqual(self.x.writes(), [])
 
+    def test_an_experiment_id_the_ledger_cannot_hold_is_an_error_and_nothing_is_sent(self):
+        # experiment is an INTEGER column: an id past SQLite's range (or a
+        # digit string too long to convert) must be a bad tag before the
+        # post goes out, not a ledger failure after it.
+        for bad in (2**63, "9" * 5000, "0"):
+            with self.assertRaises(hand.HandError, msg=repr(bad)[:40]):
+                publish.post({"anchor": "hn:1", "text": "gm", "experiment": bad})
+        self.assertEqual(self.x.writes(), [])
+
     def test_an_old_ledger_gains_the_columns_and_keeps_its_rows(self):
         conn = hand.db()
         conn.executescript(

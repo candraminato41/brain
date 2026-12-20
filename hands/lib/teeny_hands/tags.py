@@ -37,7 +37,12 @@ def split(body: Any) -> tuple[Any, dict[str, Any]]:
     experiment = body.get("experiment")
     if experiment is not None:
         if isinstance(experiment, str) and experiment.strip().isdecimal():
-            experiment = int(experiment.strip())
-        if isinstance(experiment, bool) or not isinstance(experiment, int) or experiment < 1:
+            digits = experiment.strip().lstrip("0")
+            # A digit string past the ledger's range is a bad tag here, not
+            # an int-conversion crash (or a ledger failure after the write
+            # it tags has already gone out).
+            experiment = int(digits or "0") if len(digits) <= 19 else None
+        if (isinstance(experiment, bool) or not isinstance(experiment, int)
+                or not 1 <= experiment < 2**63):
             raise hand.HandError('"experiment" is a lab experiment id (a positive whole number)')
     return rest, {"format": fmt, "experiment": experiment}
